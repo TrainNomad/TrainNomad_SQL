@@ -45,7 +45,7 @@ func NewEngine(n *Network) *Engine {
 	e := &Engine{
 		Net:          n,
 		Places:       NewPlaceIndex(n),
-		tables:       newTableCache(n, 4),
+		tables:       newTableCache(n, dayCacheSize),
 		exploreCache: map[string][]Destination{},
 		fastTypes:    make([]bool, len(n.Meta.Types)),
 	}

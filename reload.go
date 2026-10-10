@@ -131,6 +131,13 @@ func (a *App) fetch(ctx context.Context) (bool, error) {
 		a.etag = resp.Header.Get("ETag")
 		return false, nil
 	}
+	// Les DayTable de l'ancien réseau sont libérées avant de charger le nouveau : au rechargement, la
+	// mémoire contient deux réseaux (≈ 25 Mo chacun) au lieu de deux réseaux et de leurs DayTable.
+	// Une recherche pendant le chargement reconstruit simplement sa journée sur l'ancien réseau.
+	if cur := a.cur.Load(); cur != nil {
+		cur.e.tables.clear()
+		runtime.GC()
+	}
 	st, err := buildState(data, "url")
 	if err != nil {
 		return false, fmt.Errorf("réseau distant invalide : %w", err) // on garde le réseau actuel

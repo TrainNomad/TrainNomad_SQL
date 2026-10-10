@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"strconv"
 	"time"
 	_ "time/tzdata" // fuseaux embarqués : l'image Docker n'a pas besoin de /usr/share/zoneinfo
 )
@@ -22,9 +23,28 @@ func findNetwork() string {
 	return "network.bin.gz"
 }
 
+// envInt : entier lu dans l'environnement, borné ; def si absent ou invalide.
+func envInt(name string, def, min, max int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < min || n > max {
+		log.Printf("%s=%q ignoré (entier entre %d et %d attendu), valeur %d", name, v, min, max, def)
+		return def
+	}
+	return n
+}
+
 func main() {
-	// Render (offre gratuite) : 512 Mo. Le GC devient agressif avant d'approcher la limite.
-	debug.SetMemoryLimit(350 << 20)
+	// Le GC devient agressif avant d'approcher la limite (VM Oracle de 1 Go partagée par trois API :
+	// régler MEMORY_LIMIT_MB par API dans /etc/trainnomad/<api>.env).
+	memMB := envInt("MEMORY_LIMIT_MB", 350, 64, 16384)
+	debug.SetMemoryLimit(int64(memMB) << 20)
+	// Journées dépliées gardées en cache (≈ 35-40 Mo chacune) : 2 suffisent pour aujourd'hui et une autre date.
+	dayCacheSize = envInt("DAY_CACHE", dayCacheSize, 1, 8)
+	log.Printf("limite mémoire %d Mo, %d journée(s) en cache", memMB, dayCacheSize)
 
 	app := &App{
 		started: time.Now(),

@@ -130,7 +130,11 @@ func (dt *DayTable) earliestAllowed(n *Network, r int32, S, i int, t int32, excl
 	return best
 }
 
-// tableCache garde les DayTable des dernières dates interrogées (≈ 5 Mo chacune).
+// dayCacheSize : nombre de DayTable gardées (réglable par DAY_CACHE). Chacune pèse ≈ 35-40 Mo avec le
+// réseau Europe : c'est l'essentiel de la mémoire de l'API, bien plus que le réseau lui-même (≈ 25 Mo).
+var dayCacheSize = 2
+
+// tableCache garde les DayTable des dernières dates interrogées.
 type tableCache struct {
 	mu    sync.Mutex
 	net   *Network
@@ -146,6 +150,14 @@ type dayEntry struct {
 
 func newTableCache(n *Network, max int) *tableCache {
 	return &tableCache{net: n, max: max, items: map[int]*dayEntry{}}
+}
+
+// clear oublie toutes les DayTable (les recherches en cours gardent la leur jusqu'à leur fin).
+func (c *tableCache) clear() {
+	c.mu.Lock()
+	c.items = map[int]*dayEntry{}
+	c.order = nil
+	c.mu.Unlock()
 }
 
 func (c *tableCache) get(day int) *DayTable {
