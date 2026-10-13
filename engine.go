@@ -63,9 +63,9 @@ func NewEngine(n *Network) *Engine {
 // Durée maximale d'un trajet explorée par le moteur.
 const maxJourneyMinutes = 36 * 60
 
-// maxTransferWait : au-delà de cette attente en correspondance (nuit passée en gare), un trajet
-// n'est proposé que s'il n'existe aucune alternative sans (ex. Amsterdam → Séville, faute de train de
-// nuit). Un train de nuit direct n'a pas d'attente et n'est donc jamais concerné.
+// maxTransferWait : au-delà de cette attente en correspondance, le trajet comporte une nuit passée en
+// gare. Il n'est alors jamais préféré à un trajet sans (pareto), mais reste proposé à côté. Un train
+// de nuit direct n'a pas d'attente et n'est donc jamais concerné.
 const maxTransferWait = 5 * 60
 
 // Search renvoie les trajets Pareto-optimaux (départ, arrivée, correspondances, grande vitesse ou non)
@@ -191,20 +191,11 @@ func (e *Engine) isFast(dt *DayTable, j rawJourney) bool {
 	return false
 }
 
-// selectJourneys : trajets non dominés partant avant tEnd, sans nuit en gare s'il existe une
-// alternative qui l'évite.
+// selectJourneys : trajets non dominés partant avant tEnd. Un trajet avec une nuit en gare reste
+// proposé tant qu'aucun autre ne part plus tard pour arriver plus tôt (pareto) : Angers → Algésiras
+// par Madrid arrive neuf heures avant le trajet par le train de nuit, au voyageur de choisir.
 func selectJourneys(all []rawJourney, tEnd int32) []rawJourney {
-	out := departingBefore(pareto(all), tEnd)
-	short := out[:0:0]
-	for _, j := range out {
-		if !j.longWait {
-			short = append(short, j)
-		}
-	}
-	if len(short) > 0 {
-		return short
-	}
-	return out
+	return departingBefore(pareto(all), tEnd)
 }
 
 // pareto garde les trajets non dominés : un trajet est dominé par un autre qui part au plus tôt
