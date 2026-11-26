@@ -50,6 +50,7 @@ type Network struct {
 	StopCity                      []int32
 	StopChange                    []uint16
 	StopWeight                    []float32
+	StopKind                      []uint8 // 0 gare, 1 port (ferry seulement) ; vide si network.bin sans stop.kind
 
 	CityID, CityName, CityCountry []string
 	CityLat, CityLon              []float32
@@ -71,6 +72,7 @@ type Network struct {
 	TimeArr, TimeDep []uint16
 
 	TripDays   []uint32
+	TripEst    []uint32 // jours où l'horaire est estimé (flux prolongé, index dans DayBits) ; vide si network.bin sans trip.est
 	TripType   []uint16
 	TripOp     []uint8
 	TripNumber []string
@@ -106,6 +108,28 @@ func (n *Network) tripActive(trip uint32, day int) bool {
 	}
 	w := n.DayBits[int(n.TripDays[trip])*n.Meta.Words+day/64]
 	return w&(1<<(uint(day)%64)) != 0
+}
+
+// tripEstimated : horaire du trajet estimé ce jour de service (flux prolongé au-delà de sa fin, build_network.py).
+func (n *Network) tripEstimated(trip uint32, day int) bool {
+	if int(trip) >= len(n.TripEst) || day < 0 || day >= n.Meta.NDays {
+		return false
+	}
+	w := n.DayBits[int(n.TripEst[trip])*n.Meta.Words+day/64]
+	return w&(1<<(uint(day)%64)) != 0
+}
+
+// serviceDay retrouve le jour de service d'une circulation de la route r (trajet trip) qui part de sa
+// première gare à firstDep (minutes UTC), parmi les jours que DayTable matérialise autour de day.
+func (n *Network) serviceDay(r int32, trip uint32, firstDep int32, day int) int {
+	S := n.RouteStopOff[r+1] - n.RouteStopOff[r]
+	dep := int32(n.TimeDep[n.RouteTimeOff[r]+(trip-n.RouteTripOff[r])*S])
+	for d := day - daysBefore; d <= day+daysAfter; d++ {
+		if d >= 0 && d < n.Meta.NDays && n.dayBase[n.RouteTZ[r]][d]+dep == firstDep {
+			return d
+		}
+	}
+	return -1
 }
 
 // TimeAt convertit des minutes UTC (depuis BaseDate) en heure locale d'une gare.
@@ -263,6 +287,9 @@ func parseNetwork(raw []byte) (*Network, error) {
 	n.StopLat, n.StopLon = f32("stop.lat"), f32("stop.lon")
 	n.StopTZ, n.StopCity = u8("stop.tz"), i32("stop.city")
 	n.StopChange, n.StopWeight = u16("stop.change"), f32("stop.weight")
+	if s, ok := secs["stop.kind"]; ok && s.dtype == 1 && len(s.data) == len(n.StopID) {
+		n.StopKind = append([]uint8(nil), s.data...) // facultative : network.bin antérieur sans cette section
+	}
 	n.CityID, n.CityName, n.CityCountry = strs("city.id"), strs("city.name"), strs("city.country")
 	n.CityLat, n.CityLon = f32("city.lat"), f32("city.lon")
 	n.FpOff, n.FpTo, n.FpMin = u32("fp.off"), i32("fp.to"), u16("fp.min")
@@ -273,6 +300,9 @@ func parseNetwork(raw []byte) (*Network, error) {
 	n.TripDays, n.TripType, n.TripOp = u32("trip.days"), u16("trip.type"), u8("trip.op")
 	n.TripNumber = strs("trip.number")
 	n.DayBits = u64("days.bits")
+	if _, ok := secs["trip.est"]; ok {
+		n.TripEst = u32("trip.est") // facultative : network.bin antérieur sans horaires estimés
+	}
 	if perr != nil {
 		return nil, perr
 	}

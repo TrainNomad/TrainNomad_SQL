@@ -17,6 +17,8 @@ type Place struct {
 	Lon     float32 `json:"lon"`
 	// nombre de gares (villes) ; utile au front pour afficher « Paris (toutes les gares) »
 	Stations int `json:"stations,omitempty"`
+	// "port" pour un port de ferry (icône bateau dans le front) ; absent pour une gare
+	Kind string `json:"kind,omitempty"`
 
 	stops  []int32
 	weight float32
@@ -86,6 +88,9 @@ func NewPlaceIndex(n *Network) *PlaceIndex {
 			Type: "station", ID: "station:" + n.StopID[s], Name: n.StopName[s], City: n.CityName[c],
 			Country: n.StopCountry[s], Lat: n.StopLat[s], Lon: n.StopLon[s],
 			stops: []int32{int32(s)}, weight: n.StopWeight[s],
+		}
+		if s < len(n.StopKind) && n.StopKind[s] == 1 {
+			p.Kind = "port"
 		}
 		ix.byStop[s] = p
 		add(p)

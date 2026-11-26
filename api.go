@@ -24,6 +24,11 @@ type StopTime struct {
 	StopRef
 	Arrival   string `json:"arrival,omitempty"`
 	Departure string `json:"departure,omitempty"`
+
+	// temps réel (REALTIME=SNCF,NS,RENFE) : heures réelles, arrêt non desservi
+	RealArrival   string `json:"real_arrival,omitempty"`
+	RealDeparture string `json:"real_departure,omitempty"`
+	Skipped       bool   `json:"skipped,omitempty"`
 }
 
 // Leg : "train" ou "transfer" (changement dans la même gare, marche ou traversée de ville).
@@ -36,32 +41,39 @@ type Leg struct {
 	DurationMin int32   `json:"duration_min"`
 
 	// train
-	Operator     string     `json:"operator,omitempty"`
-	OperatorName string     `json:"operator_name,omitempty"`
-	TrainType    string     `json:"train_type,omitempty"`
-	TrainNumber  string     `json:"train_number,omitempty"`
-	Headsign     string     `json:"headsign,omitempty"`
-	CheckinMin   int        `json:"checkin_min,omitempty"`
-	Stops        []StopTime `json:"stops,omitempty"`
+	Operator     string       `json:"operator,omitempty"`
+	OperatorName string       `json:"operator_name,omitempty"`
+	TrainType    string       `json:"train_type,omitempty"`
+	TrainNumber  string       `json:"train_number,omitempty"`
+	Headsign     string       `json:"headsign,omitempty"`
+	CheckinMin   int          `json:"checkin_min,omitempty"`
+	Stops        []StopTime   `json:"stops,omitempty"`
+	Realtime     *LegRealtime `json:"realtime,omitempty"`       // absent : pas d'information temps réel
+	BoardSeq     int          `json:"board_sequence,omitempty"` // position de la gare de montée dans le trajet (1 = départ)
+	Estimated    bool         `json:"estimated,omitempty"`      // horaire estimé : la compagnie n'a pas encore publié ce jour
 
 	// transfer
-	TransferKind string `json:"transfer_kind,omitempty"` // "same_station" | "walk" | "city"
-	MinMin       int32  `json:"min_transfer_min,omitempty"`
-	WaitMin      int32  `json:"wait_min,omitempty"`
+	TransferKind     string `json:"transfer_kind,omitempty"` // "same_station" | "walk" | "city"
+	MinMin           int32  `json:"min_transfer_min,omitempty"`
+	WaitMin          int32  `json:"wait_min,omitempty"`
+	ConnectionAtRisk bool   `json:"connection_at_risk,omitempty"` // temps réel : correspondance compromise
 }
 
 type Journey struct {
-	ID          string   `json:"id"`
-	Departure   string   `json:"departure"`
-	Arrival     string   `json:"arrival"`
-	DurationMin int32    `json:"duration_min"`
-	Transfers   int      `json:"transfers"`
-	From        StopRef  `json:"from"`
-	To          StopRef  `json:"to"`
-	Operators   []string `json:"operators"`
-	TrainTypes  []string `json:"train_types"`
-	HighSpeed   bool     `json:"high_speed"` // au moins un train à grande vitesse (TGV, OUIGO, ICE, AVE...)
-	Legs        []Leg    `json:"legs"`
+	ID          string           `json:"id"`
+	Departure   string           `json:"departure"`
+	Arrival     string           `json:"arrival"`
+	DurationMin int32            `json:"duration_min"`
+	Transfers   int              `json:"transfers"`
+	From        StopRef          `json:"from"`
+	To          StopRef          `json:"to"`
+	Operators   []string         `json:"operators"`
+	TrainTypes  []string         `json:"train_types"`
+	LongWait    bool             `json:"long_wait,omitempty"` // attente de plus de 5 h en correspondance (nuit en gare)
+	HighSpeed   bool             `json:"high_speed"`          // au moins un train à grande vitesse (TGV, OUIGO, ICE, AVE...)
+	Estimated   bool             `json:"estimated,omitempty"` // au moins un train à l'horaire estimé (Leg.Estimated)
+	Legs        []Leg            `json:"legs"`
+	Realtime    *JourneyRealtime `json:"realtime,omitempty"`
 }
 
 type apiError struct {
@@ -92,6 +104,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/stations", h((*Server).handleStations))
 	mux.HandleFunc("/search", h((*Server).handleSearch))
 	mux.HandleFunc("/explorer", h((*Server).handleExplorer))
+	mux.HandleFunc("/realtime", h((*Server).handleRealtime))
 	mux.HandleFunc("/reload", a.handleReload)
 	return withMiddleware(mux)
 }
@@ -134,6 +147,17 @@ func param(r *http.Request, names ...string) string {
 	return ""
 }
 
+// listParam : valeurs séparées par des virgules (ex. train_types=SNCF TER,SNCF Intercités).
+func listParam(r *http.Request, name string) []string {
+	var out []string
+	for _, v := range strings.Split(param(r, name), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func intParam(r *http.Request, name string, def, min, max int) int {
 	v, err := strconv.Atoi(param(r, name))
 	if err != nil {
@@ -163,7 +187,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	n := s.e.Net
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
+	var realtime any // null : temps réel désactivé
+	if s.app.rt != nil {
+		realtime = s.app.rt.status()
+	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
+		"realtime":   realtime,
 		"status":     "ok",
 		"built_at":   n.Meta.BuiltAt,
 		"valid_from": n.FirstDate().Format("2006-01-02"),
@@ -255,31 +284,51 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := intParam(r, "limit", 10, 1, 50)
 	maxTransfers := intParam(r, "max_transfers", 6, 0, 8)
+	exclude := s.e.excludeAllBut(listParam(r, "train_types")) // seuls ces types sont empruntés
+	// long_wait=0 : sans nuit en gare. Ces trajets n'en écartent jamais d'autres (pareto) : les retirer
+	// après coup est sans perte, il faut seulement en chercher davantage.
+	noLongWait := param(r, "long_wait") == "0"
+	searchLimit := limit
+	if noLongWait {
+		searchLimit = 50
+	}
 
 	start := time.Now()
 	variants := param(r, "variants") != "0" // alternatives sans grande vitesse (TER, Intercités)
-	raw := s.e.Search(from, to, day, s.minutes(t), limit, maxTransfers, variants)
+	raw := s.e.SearchTypes(from, to, day, s.minutes(t), searchLimit, maxTransfers, variants, exclude)
 	elapsed := time.Since(start)
 
 	journeys := make([]Journey, 0, limit)
 	dt := s.e.tables.get(day)
-	for i, j := range raw {
-		if i == limit {
+	scanned := 0 // `next` repart après le dernier trajet examiné, retenu ou non
+	for _, j := range raw {
+		if len(journeys) == limit {
 			break
 		}
+		scanned++
+		if noLongWait && j.longWait {
+			continue
+		}
 		journeys = append(journeys, s.toJourney(dt, j))
+	}
+	if s.app.rt != nil {
+		// compagnies interrogées train par train (Trenitalia) : trains proches de leur départ, 2,5 s au plus
+		s.app.rt.prefetch(journeyWants(journeys), vtWaitSearch)
+		for i := range journeys {
+			s.app.rt.annotate(&journeys[i])
+		}
 	}
 
 	var next map[string]string
 	nextMin := s.minutes(t) + 24*60
-	if len(raw) > 0 {
-		nextMin = raw[min(limit, len(raw))-1].dep + 1
+	if scanned > 0 {
+		nextMin = raw[scanned-1].dep + 1
 	}
 	if nt := s.e.Net.BaseDate.Add(time.Duration(nextMin) * time.Minute).In(t.Location()); !nt.After(s.e.Net.LastDate().AddDate(0, 0, 1)) {
 		next = map[string]string{"date": nt.Format("2006-01-02"), "time": nt.Format("15:04")}
 	}
 
-	writeJSON(w, r, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"from":       from,
 		"to":         to,
 		"date":       t.Format("2006-01-02"),
@@ -288,7 +337,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"next":       next,
 		"compute_ms": elapsed.Milliseconds(),
 		"journeys":   journeys,
-	})
+		// types de train possibles entre ces deux lieux, pour le filtre train_types
+		"available_train_types": s.e.trainTypesBetween(from, to),
+	}
+	if s.app.rt != nil {
+		resp["realtime"] = s.app.rt.status()
+	}
+	writeJSON(w, r, http.StatusOK, resp)
 }
 
 func (s *Server) handleExplorer(w http.ResponseWriter, r *http.Request) {
@@ -328,7 +383,7 @@ func (s *Server) stopRef(p int32) StopRef {
 
 func (s *Server) toJourney(dt *DayTable, j rawJourney) Journey {
 	n := s.e.Net
-	out := Journey{DurationMin: j.arr - j.dep, Transfers: j.trains - 1, Operators: []string{}, TrainTypes: []string{}, HighSpeed: s.e.isFast(dt, j)}
+	out := Journey{DurationMin: j.arr - j.dep, Transfers: j.trains - 1, LongWait: j.longWait, Operators: []string{}, TrainTypes: []string{}, HighSpeed: s.e.isFast(dt, j)}
 	seenOp, seenType := map[string]bool{}, map[string]bool{}
 	var ids []string
 
@@ -372,8 +427,10 @@ func (s *Server) toJourney(dt *DayTable, j rawJourney) Journey {
 			Departure: fmtTime(n.TimeAt(dep, boardStop)), Arrival: fmtTime(n.TimeAt(arr, alightStop)),
 			DurationMin: arr - dep, Operator: op.ID, OperatorName: op.Name, TrainType: ttype,
 			TrainNumber: n.TripNumber[trip], Headsign: n.StopName[stops[S-1]],
-			CheckinMin: int(n.RouteCheckin[l.route]),
+			CheckinMin: int(n.RouteCheckin[l.route]), BoardSeq: int(l.board) + 1,
+			Estimated: n.tripEstimated(trip, n.serviceDay(l.route, trip, dt.Dep[off], dt.Day)),
 		}
+		out.Estimated = out.Estimated || leg.Estimated
 		for i := l.board; i <= l.alight; i++ {
 			st := StopTime{StopRef: s.stopRef(stops[i])}
 			if i > l.board {

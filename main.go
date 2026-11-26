@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 	_ "time/tzdata" // fuseaux embarqués : l'image Docker n'a pas besoin de /usr/share/zoneinfo
 )
@@ -37,14 +38,49 @@ func envInt(name string, def, min, max int) int {
 	return n
 }
 
+// loadPrivateEnv : clés et adresses privées (API officielles sous clé) lues dans prive/.env, jamais commité
+// (exclu par .git/info/exclude). Une variable déjà réglée dans l'environnement garde sa valeur. Absent sur le
+// serveur : rien ne change.
+func loadPrivateEnv() {
+	path := os.Getenv("PRIVATE_ENV")
+	if path == "" {
+		path = "prive/.env"
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	n := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		k, v = strings.TrimSpace(k), strings.Trim(strings.TrimSpace(v), `"'`)
+		if !ok || k == "" || v == "" {
+			continue
+		}
+		if _, set := os.LookupEnv(k); !set {
+			os.Setenv(k, v)
+			n++
+		}
+	}
+	log.Printf("%s : %d variable(s) privée(s) chargée(s)", path, n)
+}
+
 func main() {
+	loadPrivateEnv()
 	// Le GC devient agressif avant d'approcher la limite (VM Oracle de 1 Go partagée par trois API :
 	// régler MEMORY_LIMIT_MB par API dans /etc/trainnomad/<api>.env).
 	memMB := envInt("MEMORY_LIMIT_MB", 350, 64, 16384)
 	debug.SetMemoryLimit(int64(memMB) << 20)
 	// Journées dépliées gardées en cache (≈ 35-40 Mo chacune) : 2 suffisent pour aujourd'hui et une autre date.
 	dayCacheSize = envInt("DAY_CACHE", dayCacheSize, 1, 8)
-	log.Printf("limite mémoire %d Mo, %d journée(s) en cache", memMB, dayCacheSize)
+	// Durée maximale d'un trajet : 36 h par défaut ; 48 h pour les très longs voyages (Paris - Riga), au prix
+	// d'un jour de plus par journée en cache (≈ +10-15 Mo chacune) et de recherches longues plus lentes
+	setMaxJourneyHours(envInt("MAX_JOURNEY_HOURS", 36, 24, 72))
+	log.Printf("limite mémoire %d Mo, %d journée(s) en cache, trajets de %d h au plus", memMB, dayCacheSize, maxJourneyMinutes/60)
 
 	app := &App{
 		started: time.Now(),
@@ -87,6 +123,28 @@ func main() {
 	}
 	if app.url != "" && app.token == "" {
 		log.Printf("RELOAD_TOKEN absent : POST /reload désactivé, le réseau ne sera rechargé qu'au redémarrage")
+	}
+
+	// Temps réel : désactivé tant que REALTIME (ex. REALTIME=SNCF,NS,RENFE) n'est pas réglé, en local ou dans
+	// /etc/trainnomad/europe.env. REALTIME_SNCF=1 (premier réglage) vaut REALTIME=SNCF.
+	// Actualisé en tâche de fond, une boucle par compagnie, sans bloquer le démarrage.
+	rtOps := strings.Split(os.Getenv("REALTIME"), ",")
+	if os.Getenv("REALTIME_SNCF") == "1" {
+		rtOps = append(rtOps, "SNCF")
+	}
+	if rt := newRealtime(rtOps, 0); rt.enabled() {
+		every := 60 * time.Second
+		if v := os.Getenv("REALTIME_REFRESH"); v != "" {
+			if d, err := time.ParseDuration(v); err == nil && d >= 20*time.Second {
+				every = d
+			} else {
+				log.Printf("REALTIME_REFRESH=%q ignoré (durée Go ≥ 20s attendue, ex. 60s, 2m)", v)
+			}
+		}
+		rt.every = every
+		app.rt = rt
+		app.rt.run()
+		log.Printf("temps réel activé (%s), actualisé toutes les %s", strings.Join(rt.operators(), ", "), every)
 	}
 
 	port := os.Getenv("PORT")

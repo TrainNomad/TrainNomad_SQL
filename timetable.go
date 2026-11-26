@@ -17,10 +17,20 @@ type DayTable struct {
 	Sorted   []bool // la route respecte l'ordre FIFO à tous les arrêts (recherche dichotomique possible)
 }
 
-const (
-	daysBefore = 1
-	daysAfter  = 2
-)
+const daysBefore = 1
+
+// daysAfter : jours matérialisés après la date de recherche, 2 (surlendemain) jusqu'à 36 h de trajet, un de plus
+// par tranche de 24 h au-delà (setMaxJourneyHours)
+var daysAfter = 2
+
+// setMaxJourneyHours : durée maximale d'un trajet, et jours matérialisés en conséquence.
+func setMaxJourneyHours(h int) {
+	maxJourneyMinutes = int32(h) * 60
+	daysAfter = 2
+	if h > 36 {
+		daysAfter += (h - 36 + 23) / 24
+	}
+}
 
 func buildDayTable(n *Network, day int) *DayTable {
 	nr := n.NumRoutes()

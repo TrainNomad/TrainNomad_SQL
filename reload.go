@@ -46,6 +46,8 @@ type App struct {
 	statusMu  sync.Mutex
 	lastCheck time.Time
 	lastError string
+
+	rt *Realtime // temps réel ; nil = désactivé (REALTIME absent)
 }
 
 // buildState compile un réseau et préchauffe l'horaire du jour avant publication.

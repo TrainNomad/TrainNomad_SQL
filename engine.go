@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,8 +61,9 @@ func NewEngine(n *Network) *Engine {
 	return e
 }
 
-// Durée maximale d'un trajet explorée par le moteur.
-const maxJourneyMinutes = 36 * 60
+// Durée maximale d'un trajet explorée par le moteur (MAX_JOURNEY_HOURS, 36 h par défaut). Au-delà de 36 h,
+// les journées dépliées couvrent un jour de plus (daysAfter) : plus de mémoire et des recherches plus longues.
+var maxJourneyMinutes int32 = 36 * 60
 
 // maxTransferWait : au-delà de cette attente en correspondance, le trajet comporte une nuit passée en
 // gare. Il n'est alors jamais préféré à un trajet sans (pareto), mais reste proposé à côté. Un train
@@ -75,10 +77,16 @@ const maxTransferWait = 5 * 60
 // variants : pour chaque tranche contenant un trajet à grande vitesse, un second calcul sans
 // grande vitesse propose l'alternative TER / Intercités (ex. Vitré → Laval → Le Mans → Paris).
 func (e *Engine) Search(from, to *Place, day int, tStart int32, limit, maxTransfers int, variants bool) []rawJourney {
+	return e.SearchTypes(from, to, day, tStart, limit, maxTransfers, variants, nil)
+}
+
+// SearchTypes : comme Search, sans emprunter les types de train marqués dans exclude (index Meta.Types,
+// nil = tous autorisés). Les minorants restent ceux du réseau complet : moins serrés, toujours valides.
+func (e *Engine) SearchTypes(from, to *Place, day int, tStart int32, limit, maxTransfers int, variants bool, exclude []bool) []rawJourney {
 	dt := e.tables.get(day)
 	lb := e.Net.lowerBounds(to.stops)
 	var slowLB []int32 // calculé au premier besoin
-	variants = variants && e.hasFast
+	variants = variants && e.hasFast && exclude == nil
 	var all []rawJourney
 	seen := map[string]bool{}
 	run := func(t0, t1 int32, lb []int32, exclude []bool) (fast bool) {
@@ -115,7 +123,7 @@ func (e *Engine) Search(from, to *Place, day int, tStart int32, limit, maxTransf
 	var out []rawJourney
 	tEnd := tStart
 	for _, width := range []int32{6 * 60, 6 * 60, 12 * 60} {
-		if run(tEnd, tEnd+width, lb, nil) && variants {
+		if run(tEnd, tEnd+width, lb, exclude) && variants {
 			runSlow(tEnd, tEnd+width)
 		}
 		tEnd += width
@@ -138,7 +146,7 @@ func (e *Engine) Search(from, to *Place, day int, tStart int32, limit, maxTransf
 	}
 	grew := false
 	if end := lastArr - minAt(lb, from.stops); end > tEnd {
-		run(tEnd, end, lb, nil)
+		run(tEnd, end, lb, exclude)
 		grew = true
 	}
 	if lastSlowArr > 0 {
@@ -153,6 +161,50 @@ func (e *Engine) Search(from, to *Place, day int, tStart int32, limit, maxTransf
 	if grew {
 		out = selectJourneys(all, tEnd)
 	}
+	return out
+}
+
+// excludeAllBut : types interdits quand seuls ceux nommés sont autorisés (aucun nom : nil, tout est permis).
+func (e *Engine) excludeAllBut(allowed []string) []bool {
+	if len(allowed) == 0 {
+		return nil
+	}
+	exclude := make([]bool, len(e.Net.Meta.Types))
+	for i, t := range e.Net.Meta.Types {
+		exclude[i] = !slices.Contains(allowed, t)
+	}
+	return exclude
+}
+
+type TrainTypeInfo struct {
+	Name      string `json:"name"`
+	HighSpeed bool   `json:"high_speed"`
+}
+
+// trainTypesBetween : types de train desservant à la fois le départ et l'arrivée (tous jours confondus),
+// proposés comme filtres même quand les trajets affichés ne les empruntent pas (TER entre deux villes TGV).
+func (e *Engine) trainTypesBetween(from, to *Place) []TrainTypeInfo {
+	n := e.Net
+	at := func(p *Place) []bool {
+		seen := make([]bool, len(n.Meta.Types))
+		for _, s := range p.stops {
+			for k := n.StopRouteOff[s]; k < n.StopRouteOff[s+1]; k++ {
+				r := n.StopRoutes[k]
+				for t := n.RouteTripOff[r]; t < n.RouteTripOff[r+1]; t++ {
+					seen[n.TripType[t]] = true
+				}
+			}
+		}
+		return seen
+	}
+	atFrom, atTo := at(from), at(to)
+	out := []TrainTypeInfo{}
+	for i, name := range n.Meta.Types {
+		if atFrom[i] && atTo[i] {
+			out = append(out, TrainTypeInfo{Name: name, HighSpeed: e.fastTypes[i]})
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
 	return out
 }
 
