@@ -79,7 +79,7 @@ func BenchmarkExplore(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		e.exploreCache = map[string][]Destination{}
 		e.exploreOrder = nil
-		e.Explore(f, day, t0, t0+24*60, 2)
+		e.Explore(f, day, t0, t0+24*60, 2, true)
 	}
 }
 

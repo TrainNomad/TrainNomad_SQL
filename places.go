@@ -17,11 +17,12 @@ type Place struct {
 	Lon     float32 `json:"lon"`
 	// nombre de gares (villes) ; utile au front pour afficher « Paris (toutes les gares) »
 	Stations int `json:"stations,omitempty"`
-	// "port" pour un port de ferry (icône bateau dans le front) ; absent pour une gare
+	// "port" pour un port de ferry (icône bateau dans le front), "bus" pour un arrêt de car ; absent pour une gare
 	Kind string `json:"kind,omitempty"`
 
-	stops  []int32
-	weight float32
+	stops   []int32
+	weight  float32
+	busOnly bool // arrêt de car, ou ville sans autre arrêt : masqué de l'autocomplétion sans include_bus
 }
 
 type placeEntry struct {
@@ -65,6 +66,30 @@ func normalize(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// cityAliases : nom local ou anglais des grandes villes dont le réseau porte le nom français, par
+// identifiant Wikidata. Sans eux « Roma » désigne Roman (Bulgarie) et « Köln » Kolno (Pologne).
+var cityAliases = map[string][]string{
+	"Q220": {"Roma"}, "Q490": {"Milano"}, "Q2634": {"Napoli"}, "Q495": {"Torino"}, "Q641": {"Venezia", "Venice"},
+	"Q2044": {"Firenze"}, "Q1449": {"Genova", "Genoa"}, "Q1891": {"Bologna"}, "Q617": {"Padova", "Padua"},
+	"Q2028": {"Verona"}, "Q13375": {"Pisa"}, "Q3376": {"Trento"}, "Q13670": {"Siracusa"}, "Q6247": {"Mantova"},
+	"Q6761": {"Livorno"}, "Q84": {"London"}, "Q23436": {"Edinburgh"}, "Q1741": {"Wien", "Vienna"},
+	"Q34713": {"Salzburg"}, "Q1085": {"Praha"}, "Q43453": {"Plzeň"}, "Q365": {"Köln"}, "Q1726": {"München"},
+	"Q1794": {"Frankfurt", "Frankfurt am Main"}, "Q2090": {"Nürnberg"}, "Q1055": {"Hamburg"},
+	"Q1715": {"Hannover", "Hanover"}, "Q24879": {"Bremen"}, "Q1731": {"Dresden"}, "Q3138": {"Trier"},
+	"Q1017": {"Aachen"}, "Q1720": {"Mainz"}, "Q3104": {"Koblenz"}, "Q2978": {"Regensburg"},
+	"Q2833": {"Freiburg", "Freiburg im Breisgau"}, "Q3834": {"Konstanz"}, "Q12892": {"Antwerpen", "Antwerp"},
+	"Q1296": {"Gent", "Ghent"}, "Q12994": {"Brugge"}, "Q239": {"Brussel", "Brussels"}, "Q118958": {"Leuven"},
+	"Q162022": {"Mechelen"}, "Q12995": {"Kortrijk"}, "Q12996": {"Oostende", "Ostend"},
+	"Q36600": {"Den Haag", "The Hague"}, "Q597": {"Lisboa", "Lisbon"}, "Q8717": {"Sevilla", "Seville"},
+	"Q5818": {"Córdoba"}, "Q10305": {"Zaragoza"}, "Q1492": {"Barcelona"}, "Q8818": {"Valencia", "València"},
+	"Q8810": {"Granada"}, "Q10313": {"San Sebastián", "Donostia"}, "Q10282": {"Pamplona", "Iruña"},
+	"Q8757": {"A Coruña", "La Coruña"}, "Q15088": {"Tarragona"}, "Q7038": {"Girona", "Gerona"},
+	"Q15090": {"Lleida"}, "Q15682": {"Cádiz"}, "Q270": {"Warszawa", "Warsaw"}, "Q31487": {"Kraków"},
+	"Q3711": {"Beograd"}, "Q1524": {"Athina", "Athens"}, "Q1748": {"København", "Copenhagen"},
+	"Q19660": {"București", "Bucharest"}, "Q71": {"Geneva", "Genf"}, "Q78": {"Basel"}, "Q70": {"Bern"},
+	"Q4191": {"Luzern"}, "Q25287": {"Gothenburg"}, "Q21422680": {"Thessaloniki"},
+}
+
 func NewPlaceIndex(n *Network) *PlaceIndex {
 	ix := &PlaceIndex{byID: map[string]*Place{}, byStop: make([]*Place, len(n.StopID))}
 	add := func(p *Place) {
@@ -72,15 +97,27 @@ func NewPlaceIndex(n *Network) *PlaceIndex {
 		norm := normalize(p.Name)
 		ix.entries = append(ix.entries, placeEntry{norm, strings.Fields(norm), p})
 	}
+	alias := func(c int, p *Place) {
+		for _, a := range cityAliases[n.CityID[c]] {
+			norm := normalize(a)
+			ix.entries = append(ix.entries, placeEntry{norm, strings.Fields(norm), p})
+		}
+	}
 	for c := range n.CityID {
 		stops := n.CityStops[c]
 		if len(stops) < 2 {
 			continue // ville à gare unique : seule la gare est proposée
 		}
+		busOnly := true
+		for _, s := range stops {
+			busOnly = busOnly && n.isBusStop(s)
+		}
 		add(&Place{
 			Type: "city", ID: "city:" + n.CityID[c], Name: n.CityName[c], Country: n.CityCountry[c],
 			Lat: n.CityLat[c], Lon: n.CityLon[c], Stations: len(stops), stops: stops, weight: n.CityWeight[c],
+			busOnly: busOnly,
 		})
+		alias(c, ix.byID["city:"+n.CityID[c]])
 	}
 	for s := range n.StopID {
 		c := n.StopCity[s]
@@ -91,12 +128,23 @@ func NewPlaceIndex(n *Network) *PlaceIndex {
 		}
 		if s < len(n.StopKind) && n.StopKind[s] == 1 {
 			p.Kind = "port"
+		} else if n.isBusStop(int32(s)) {
+			p.Kind, p.busOnly = "bus", true
 		}
 		ix.byStop[s] = p
 		add(p)
+		if len(n.CityStops[c]) == 1 {
+			alias(int(c), p)
+		}
 		// seule gare de sa ville, sous un autre nom : trouvable aussi par le nom de la ville
 		// (« saint aubin des landes » -> gare Les Lacs)
 		if norm := normalize(n.CityName[c]); len(n.CityStops[c]) == 1 && norm != "" && norm != normalize(p.Name) {
+			ix.entries = append(ix.entries, placeEntry{norm, strings.Fields(norm), p})
+		}
+		// port : trouvable aussi sans la parenthèse. « Rønne (port) » est rangé dans la commune de Bornholm,
+		// « Virtsu (port) » dans celle de Lääneranna : le nom seul ne désignait rien
+		if base, _, ok := strings.Cut(p.Name, " ("); ok && p.Kind == "port" {
+			norm := normalize(base)
 			ix.entries = append(ix.entries, placeEntry{norm, strings.Fields(norm), p})
 		}
 	}
@@ -175,8 +223,22 @@ const maxCityStations = 8
 // Autocomplete : comme Search, mais chaque ville est suivie de ses gares (les plus fréquentées
 // d'abord), y compris celles dont le nom ne contient pas la requête (« rennes » -> Rennes, puis
 // Rennes et Pontchaillou). Une gare dont la ville est proposée n'apparaît que sous sa ville.
-func (ix *PlaceIndex) Autocomplete(q string, limit int) []*Place {
+// includeBus=false : sans les arrêts de car ni les villes qui n'ont qu'eux.
+func (ix *PlaceIndex) Autocomplete(q string, limit int, includeBus bool) []*Place {
 	hits := ix.Search(q, limit)
+	if !includeBus {
+		hits = ix.Search(q, limit*3) // de quoi remplacer les arrêts de car écartés
+		kept := hits[:0]
+		for _, p := range hits {
+			if !p.busOnly {
+				kept = append(kept, p)
+			}
+		}
+		hits = kept
+		if len(hits) > limit {
+			hits = hits[:limit]
+		}
+	}
 	children := map[*Place][]*Place{}
 	listed := map[*Place]bool{}
 	for _, p := range hits {
@@ -185,7 +247,9 @@ func (ix *PlaceIndex) Autocomplete(q string, limit int) []*Place {
 		}
 		stations := make([]*Place, 0, len(p.stops))
 		for _, s := range p.stops {
-			stations = append(stations, ix.byStop[s])
+			if st := ix.byStop[s]; includeBus || !st.busOnly {
+				stations = append(stations, st)
+			}
 		}
 		sort.SliceStable(stations, func(a, b int) bool { return stations[a].weight > stations[b].weight })
 		for _, st := range stations {
@@ -218,6 +282,30 @@ func (ix *PlaceIndex) Resolve(v string) *Place {
 	}
 	if p, ok := ix.byID[v]; ok {
 		return p
+	}
+	// nom exact d'abord (« Bar », Monténégro, avant Bari) : une ville avant une gare, puis la plus fréquentée
+	var best, port *Place
+	nq := normalize(v)
+	for _, e := range ix.entries {
+		if e.norm != nq || nq == "" {
+			continue
+		}
+		p := e.place
+		if best == nil || (p.Type == "city") != (best.Type == "city") && p.Type == "city" ||
+			p.Type == best.Type && p.weight > best.weight {
+			best = p
+		}
+		if p.Kind == "port" && normalize(p.City) == nq && (port == nil || p.weight > port.weight) {
+			port = p
+		}
+	}
+	// le port de la ville de ce nom avant une gare homonyme d'une autre ville (« Bastia » : la Corse, pas la
+	// gare de Bastia Umbra)
+	if port != nil && best.Type != "city" && normalize(best.City) != nq {
+		best = port
+	}
+	if best != nil {
+		return best
 	}
 	if res := ix.Search(v, 1); len(res) > 0 {
 		return res[0]

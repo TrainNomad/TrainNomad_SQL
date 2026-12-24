@@ -20,6 +20,11 @@ type Engine struct {
 	hasFast   bool
 	slowLB    *lbGraph // minorants sans grande vitesse (passe « variantes »)
 
+	// busTypes : cars longue distance (FlixBus), écartés sauf demande expresse (include_bus=1). Les bus de
+	// remplacement d'un train (« Bus », « Trenitalia Bus »...) n'en font pas partie : ils restent permis.
+	busTypes []bool
+	hasBus   bool
+
 	exploreMu    sync.Mutex
 	exploreCache map[string][]Destination
 	exploreOrder []string
@@ -42,6 +47,38 @@ var fastTypeNames = map[string]bool{
 	"ÖBB Railjet": true, "ČD Railjet": true, "MÁV Railjet": true, "DSB Railjet": true, "ZSSK Railjet": true,
 }
 
+// busTypeNames : types des cars longue distance (gtfs/build_network.py, trip_labels).
+var busTypeNames = map[string]bool{"FlixBus": true, "PACO": true, "ALSA": true, "ZOU! Express": true, "Cars Région Express": true, "National Express": true, "Scottish Citylink": true, "Ember": true,
+	"Bus Éireann": true, "Aircoach": true, "Irish Citylink": true, "Dublin Coach": true, "JJ Kavanagh": true, "Wexford Bus": true, "Lux Express": true, "GoBus": true, "Estonian Lines": true, "NOR-WAY": true, "Vy Buss": true, "Vy Bus4You": true, "Arriva Slovenija": true, "Nomago": true, "AP Murska Sobota": true,
+	"Y-Buss": true, "Masexpressen": true, "Bergkvara": true, "Västervik Express": true, "Silverlinjen": true, "Kombardo Expressen": true, "Härjedalingen": true, "Cotral": true, "ARST Car": true, "Cars Calabre": true, "Galeb": true, "Livno-Bus": true, "RegioJet Bus": true, "BusLine": true, "Arriva Bus": true, "United Buses": true, "Trado-Bus": true, "SAD Prešov": true, "SAD Humenné": true, "SAD Zvolen": true, "Arriva Michalovce": true, "PlusBus": true,
+	"BreizhGo Car": true, "Aléop Car": true, "NOMAD Car": true, "Rémi Car": true, "Mobigo Car": true, "liO Car": true, "Fluo Car": true, "ZOU! Proximité": true, "Cars Région Auvergne-Rhône-Alpes": true, "Cars Région Nouvelle-Aquitaine": true, "Cars Hauts-de-France": true, "Guingamp-Paimpol Mobilité": true, "Via Strada": true}
+
+// withoutBus : exclude augmenté des cars longue distance (nil si rien n'est exclu).
+func (e *Engine) withoutBus(exclude []bool) []bool {
+	if !e.hasBus {
+		return exclude
+	}
+	out := make([]bool, len(e.busTypes))
+	for i := range out {
+		out[i] = e.busTypes[i] || (exclude != nil && exclude[i])
+	}
+	return out
+}
+
+// isBusStop : arrêt de car (référentiel « arret_car »), sans train.
+// onlyBus : types à exclure pour ne garder que les bus (onglet Bus du site).
+func (e *Engine) onlyBus() []bool {
+	out := make([]bool, len(e.busTypes))
+	for i, b := range e.busTypes {
+		out[i] = !b
+	}
+	return out
+}
+
+func (n *Network) isBusStop(s int32) bool {
+	return int(s) < len(n.StopKind) && n.StopKind[s] == 2
+}
+
 func NewEngine(n *Network) *Engine {
 	e := &Engine{
 		Net:          n,
@@ -49,10 +86,14 @@ func NewEngine(n *Network) *Engine {
 		tables:       newTableCache(n, dayCacheSize),
 		exploreCache: map[string][]Destination{},
 		fastTypes:    make([]bool, len(n.Meta.Types)),
+		busTypes:     make([]bool, len(n.Meta.Types)),
 	}
 	for i, t := range n.Meta.Types {
 		if fastTypeNames[t] {
 			e.fastTypes[i], e.hasFast = true, true
+		}
+		if busTypeNames[t] {
+			e.busTypes[i], e.hasBus = true, true
 		}
 	}
 	if e.hasFast {
@@ -77,16 +118,21 @@ const maxTransferWait = 5 * 60
 // variants : pour chaque tranche contenant un trajet à grande vitesse, un second calcul sans
 // grande vitesse propose l'alternative TER / Intercités (ex. Vitré → Laval → Le Mans → Paris).
 func (e *Engine) Search(from, to *Place, day int, tStart int32, limit, maxTransfers int, variants bool) []rawJourney {
-	return e.SearchTypes(from, to, day, tStart, limit, maxTransfers, variants, nil)
+	return e.SearchTypes(from, to, day, tStart, limit, maxTransfers, variants, nil, false)
 }
 
 // SearchTypes : comme Search, sans emprunter les types de train marqués dans exclude (index Meta.Types,
-// nil = tous autorisés). Les minorants restent ceux du réseau complet : moins serrés, toujours valides.
-func (e *Engine) SearchTypes(from, to *Place, day int, tStart int32, limit, maxTransfers int, variants bool, exclude []bool) []rawJourney {
+// nil = tous autorisés). noBus : sans car longue distance (FlixBus). Les minorants restent ceux du réseau
+// complet : moins serrés, toujours valides.
+func (e *Engine) SearchTypes(from, to *Place, day int, tStart int32, limit, maxTransfers int, variants bool, exclude []bool, noBus bool) []rawJourney {
 	dt := e.tables.get(day)
 	lb := e.Net.lowerBounds(to.stops)
 	var slowLB []int32 // calculé au premier besoin
 	variants = variants && e.hasFast && exclude == nil
+	slowExclude := e.fastTypes
+	if noBus {
+		exclude, slowExclude = e.withoutBus(exclude), e.withoutBus(e.fastTypes)
+	}
 	var all []rawJourney
 	seen := map[string]bool{}
 	run := func(t0, t1 int32, lb []int32, exclude []bool) (fast bool) {
@@ -118,7 +164,7 @@ func (e *Engine) SearchTypes(from, to *Place, day int, tStart int32, limit, maxT
 		if slowLB == nil {
 			slowLB = e.Net.boundsOn(e.slowLB, to.stops)
 		}
-		run(t0, t1, slowLB, e.fastTypes)
+		run(t0, t1, slowLB, slowExclude)
 	}
 	var out []rawJourney
 	tEnd := tStart
@@ -164,6 +210,44 @@ func (e *Engine) SearchTypes(from, to *Place, day int, tStart int32, limit, maxT
 	return out
 }
 
+// SearchEachBus : onglet Bus quand le réseau compte plusieurs compagnies de cars (FlixBus, PACO). Une seule
+// recherche ne garde que les trajets qu'aucun autre ne bat (parti plus tard, arrivé plus tôt) : un PACO Lille
+// 08:00 -> Paris 11:30 disparaissait derrière un FlixBus 08:10 -> 10:25. Comme un comparateur, chaque compagnie
+// est cherchée seule et les résultats sont réunis par heure de départ (un trajet en double n'est gardé qu'une fois).
+func (e *Engine) SearchEachBus(from, to *Place, day int, tStart int32, limit, maxTransfers int) []rawJourney {
+	var types []int
+	for i, b := range e.busTypes {
+		if b {
+			types = append(types, i)
+		}
+	}
+	if len(types) < 2 {
+		return e.SearchTypes(from, to, day, tStart, limit, maxTransfers, false, e.onlyBus(), false)
+	}
+	dt := e.tables.get(day)
+	seen := map[string]bool{}
+	var all []rawJourney
+	for _, keep := range types {
+		exclude := make([]bool, len(e.busTypes))
+		for i := range exclude {
+			exclude[i] = i != keep
+		}
+		for _, j := range e.SearchTypes(from, to, day, tStart, limit, maxTransfers, false, exclude, false) {
+			if sig := e.signature(dt, j); !seen[sig] {
+				seen[sig] = true
+				all = append(all, j)
+			}
+		}
+	}
+	slices.SortStableFunc(all, func(a, b rawJourney) int {
+		if a.dep != b.dep {
+			return int(a.dep - b.dep)
+		}
+		return int(a.arr - b.arr)
+	})
+	return all
+}
+
 // excludeAllBut : types interdits quand seuls ceux nommés sont autorisés (aucun nom : nil, tout est permis).
 func (e *Engine) excludeAllBut(allowed []string) []bool {
 	if len(allowed) == 0 {
@@ -183,7 +267,7 @@ type TrainTypeInfo struct {
 
 // trainTypesBetween : types de train desservant à la fois le départ et l'arrivée (tous jours confondus),
 // proposés comme filtres même quand les trajets affichés ne les empruntent pas (TER entre deux villes TGV).
-func (e *Engine) trainTypesBetween(from, to *Place) []TrainTypeInfo {
+func (e *Engine) trainTypesBetween(from, to *Place, noBus bool) []TrainTypeInfo {
 	n := e.Net
 	at := func(p *Place) []bool {
 		seen := make([]bool, len(n.Meta.Types))
@@ -200,7 +284,7 @@ func (e *Engine) trainTypesBetween(from, to *Place) []TrainTypeInfo {
 	atFrom, atTo := at(from), at(to)
 	out := []TrainTypeInfo{}
 	for i, name := range n.Meta.Types {
-		if atFrom[i] && atTo[i] {
+		if atFrom[i] && atTo[i] && !(noBus && e.busTypes[i]) {
 			out = append(out, TrainTypeInfo{Name: name, HighSpeed: e.fastTypes[i]})
 		}
 	}
@@ -322,8 +406,8 @@ type arrivalBest struct {
 
 // Explore calcule en un seul passage RAPTOR (sans destination) le trajet le plus court vers
 // toutes les gares atteignables depuis `from` pour les départs de la fenêtre.
-func (e *Engine) Explore(from *Place, day int, tStart, tEnd int32, maxTransfers int) []Destination {
-	key := fmt.Sprintf("%s|%d|%d|%d|%d", from.ID, day, tStart, tEnd, maxTransfers)
+func (e *Engine) Explore(from *Place, day int, tStart, tEnd int32, maxTransfers int, noBus bool) []Destination {
+	key := fmt.Sprintf("%s|%d|%d|%d|%d|%t", from.ID, day, tStart, tEnd, maxTransfers, noBus)
 	e.exploreMu.Lock()
 	if res, ok := e.exploreCache[key]; ok {
 		e.exploreMu.Unlock()
@@ -335,12 +419,17 @@ func (e *Engine) Explore(from *Place, day int, tStart, tEnd int32, maxTransfers 
 	dt := e.tables.get(day)
 	best := make([]arrivalBest, n.NumStops())
 	direct := make([]arrivalBest, n.NumStops())
+	var exclude []bool
+	if noBus {
+		exclude = e.withoutBus(nil)
+	}
 	runRaptor(n, dt, &rangeQuery{
 		origins:     from.stops,
 		tStart:      tStart,
 		tEnd:        tEnd,
 		maxRounds:   maxTransfers + 1,
 		maxDuration: maxJourneyMinutes,
+		exclude:     exclude,
 		onArrival: func(k int, p int32, arr, dep int32) {
 			dur := arr - dep
 			if b := &best[p]; b.trains == 0 || dur < b.dur {
@@ -365,7 +454,7 @@ func (e *Engine) Explore(from *Place, day int, tStart, tEnd int32, maxTransfers 
 	byCity := map[int32]*cityBest{}
 	for s := int32(0); s < int32(n.NumStops()); s++ {
 		c := n.StopCity[s]
-		if best[s].trains == 0 || isOrigin[c] {
+		if best[s].trains == 0 || isOrigin[c] || (noBus && n.isBusStop(s)) {
 			continue
 		}
 		cb := byCity[c]

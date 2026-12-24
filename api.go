@@ -158,6 +158,38 @@ func listParam(r *http.Request, name string) []string {
 	return out
 }
 
+// includeBus : include_bus=1 ajoute les cars longue distance (FlixBus) aux trajets, à l'explorateur et à
+// l'autocomplétion ; sans lui, l'API ne propose que des trains (et leurs bus de remplacement).
+func includeBus(r *http.Request) bool {
+	v := param(r, "include_bus")
+	return v == "1" || v == "true" || searchMode(r) != ""
+}
+
+// searchMode : onglets du site. "" (défaut) trains seuls ; "bus" bus seuls (FlixBus) ; "mixte" trajets
+// combinant au moins un bus et un train.
+func searchMode(r *http.Request) string {
+	switch m := param(r, "mode"); m {
+	case "bus", "mixte":
+		return m
+	}
+	return ""
+}
+
+// busLegs : nombre d'étapes en bus (FlixBus) et en train d'un trajet.
+func busLegs(j Journey) (bus, rail int) {
+	for _, l := range j.Legs {
+		if l.Type != "train" {
+			continue
+		}
+		if busTypeNames[l.TrainType] {
+			bus++
+		} else {
+			rail++
+		}
+	}
+	return bus, rail
+}
+
 func intParam(r *http.Request, name string, def, min, max int) int {
 	v, err := strconv.Atoi(param(r, name))
 	if err != nil {
@@ -212,7 +244,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStations(w http.ResponseWriter, r *http.Request) {
 	q := param(r, "q")
 	limit := intParam(r, "limit", 10, 1, 50)
-	res := s.e.Places.Autocomplete(q, limit)
+	res := s.e.Places.Autocomplete(q, limit, includeBus(r))
 	if res == nil {
 		res = []*Place{}
 	}
@@ -285,17 +317,32 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	limit := intParam(r, "limit", 10, 1, 50)
 	maxTransfers := intParam(r, "max_transfers", 6, 0, 8)
 	exclude := s.e.excludeAllBut(listParam(r, "train_types")) // seuls ces types sont empruntés
+	mode := searchMode(r)
+	switch {
+	case mode == "bus":
+		exclude = s.e.onlyBus() // les filtres de train ne s'appliquent pas aux bus
+	case mode == "mixte" && exclude != nil:
+		for i, b := range s.e.busTypes {
+			exclude[i] = exclude[i] && !b // filtres de train + tous les bus
+		}
+	}
 	// long_wait=0 : sans nuit en gare. Ces trajets n'en écartent jamais d'autres (pareto) : les retirer
 	// après coup est sans perte, il faut seulement en chercher davantage.
 	noLongWait := param(r, "long_wait") == "0"
 	searchLimit := limit
-	if noLongWait {
-		searchLimit = 50
+	if noLongWait || mode == "mixte" {
+		searchLimit = 50 // trajets écartés après coup : en chercher davantage
 	}
 
 	start := time.Now()
 	variants := param(r, "variants") != "0" // alternatives sans grande vitesse (TER, Intercités)
-	raw := s.e.SearchTypes(from, to, day, s.minutes(t), searchLimit, maxTransfers, variants, exclude)
+	noBus := !includeBus(r)
+	var raw []rawJourney
+	if mode == "bus" {
+		raw = s.e.SearchEachBus(from, to, day, s.minutes(t), searchLimit, maxTransfers) // chaque compagnie de cars
+	} else {
+		raw = s.e.SearchTypes(from, to, day, s.minutes(t), searchLimit, maxTransfers, variants, exclude, noBus)
+	}
 	elapsed := time.Since(start)
 
 	journeys := make([]Journey, 0, limit)
@@ -309,7 +356,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		if noLongWait && j.longWait {
 			continue
 		}
-		journeys = append(journeys, s.toJourney(dt, j))
+		jr := s.toJourney(dt, j)
+		if mode == "mixte" {
+			if bus, rail := busLegs(jr); bus == 0 || rail == 0 {
+				continue
+			}
+		}
+		journeys = append(journeys, jr)
 	}
 	if s.app.rt != nil {
 		// compagnies interrogées train par train (Trenitalia) : trains proches de leur départ, 2,5 s au plus
@@ -338,7 +391,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"compute_ms": elapsed.Milliseconds(),
 		"journeys":   journeys,
 		// types de train possibles entre ces deux lieux, pour le filtre train_types
-		"available_train_types": s.e.trainTypesBetween(from, to),
+		"available_train_types": s.e.trainTypesBetween(from, to, noBus),
+		// réseau avec des bus (FlixBus) : le site propose alors les onglets Bus et Train + bus (mode=)
+		"bus_available": s.e.hasBus,
 	}
 	if s.app.rt != nil {
 		resp["realtime"] = s.app.rt.status()
@@ -358,7 +413,7 @@ func (s *Server) handleExplorer(w http.ResponseWriter, r *http.Request) {
 		tEnd = s.minutes(t) + 60
 	}
 	start := time.Now()
-	dests := s.e.Explore(from, day, s.minutes(t), tEnd, maxTransfers)
+	dests := s.e.Explore(from, day, s.minutes(t), tEnd, maxTransfers, !includeBus(r))
 	if limit := intParam(r, "limit", 0, 0, 5000); limit > 0 && len(dests) > limit {
 		dests = dests[:limit]
 	}

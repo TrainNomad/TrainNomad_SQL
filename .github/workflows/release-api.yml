@@ -1,7 +1,7 @@
 name: Publier l'API
 
-# Compile l'API Europe pour le serveur (Linux x86) et la publie dans la Release GitHub « api-latest ».
-# Le serveur vérifie cette Release toutes les 5 minutes, installe la nouvelle version et redémarre
+# Compile l'API Europe pour les serveurs et la publie dans les Releases GitHub « api-latest » (Linux x86,
+# ancienne VM) et « api-latest-arm64 » (Linux ARM, VM A1). Chaque serveur vérifie sa Release toutes les 5 minutes, installe la nouvelle version et redémarre
 # l'API (Backend/serveur/maj/trainnomad-update) : aucun accès SSH depuis GitHub, aucun secret.
 on:
   push:
@@ -54,3 +54,21 @@ jobs:
           # En dernier : c'est ce fichier que le serveur surveille, il ne doit changer qu'une fois le reste en place
           gh release upload "$RELEASE_TAG" SHA256SUMS --clobber
           gh release edit "$RELEASE_TAG" --notes "$NOTES"
+
+      - name: Compiler pour Linux ARM et publier dans la Release api-latest-arm64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: api-latest-arm64
+        run: |
+          # Même nom de fichier (api) dans une Release à part : l'ancienne VM x86 ne voit pas ce binaire
+          mkdir -p arm64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o arm64/api .
+          cd arm64
+          sha256sum api > SHA256SUMS
+          NOTES="Compilée pour Linux ARM le $(date -u +%Y-%m-%dT%H:%M:%SZ) à partir de ${GITHUB_SHA::7} (run ${{ github.run_id }}). Installée automatiquement par la VM A1 : ne pas supprimer."
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "API Europe (dernière version, ARM)" --notes "$NOTES" --latest=false
+          fi
+          gh release upload "$TAG" api --clobber
+          gh release upload "$TAG" SHA256SUMS --clobber
+          gh release edit "$TAG" --notes "$NOTES"
